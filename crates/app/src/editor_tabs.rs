@@ -1467,9 +1467,44 @@ impl EditorTabs {
         cx.notify();
     }
 
-    fn render_banner(&self, id: EntityId, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// Unlocks a tab that is read-only for its mixed line endings: writes it with `\n` alone, as the
+    /// editor already holds it.
+    fn convert_to_lf(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        let tab = &mut self.tabs[index];
+        tab.read_only = false;
+        tab.line_ending = LineEnding::Lf;
+        // An edit until it is written, so a save that fails is tried again.
+        tab.dirty = true;
+        tab.pass_through = false;
+        self.save(id, false, false, true, window, cx).detach();
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    /// The bar over the editor of a tab that waits for the user: its file changed on disk under
+    /// edits, or is read-only for its mixed line endings.
+    fn render_banner(&self, tab: &Tab, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let id = tab.editor.entity_id();
+        let (message, buttons) = if tab.conflict.is_some() {
+            let reload = subwy_button("reload", "Reload", cx).on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| this.reload_from_disk(id, window, cx),
+            ));
+            let keep_mine = subwy_button("keep-mine", "Keep mine", cx)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.keep_mine(id, cx)));
+            ("Changed on disk", vec![reload, keep_mine])
+        } else if tab.read_only {
+            let convert = subwy_button("convert-to-lf", "Convert to LF", cx).on_click(cx.listener(
+                move |this, _: &ClickEvent, window, cx| this.convert_to_lf(id, window, cx),
+            ));
+            ("Read-only: mixed line endings", vec![convert])
+        } else {
+            return None;
+        };
         let p = theme::colors(cx);
-        div()
+        let banner = div()
             .flex_none()
             .h(z(size::TAB_BAR, cx))
             .flex()
@@ -1481,20 +1516,9 @@ impl EditorTabs {
             .border_color(c(p.line))
             .text_size(z(12.5, cx))
             .text_color(c(p.ink))
-            .child("Changed on disk")
-            .child(
-                div()
-                    .flex()
-                    .gap(z(8., cx))
-                    .child(subwy_button("reload", "Reload", cx).on_click(cx.listener(
-                        move |this, _: &ClickEvent, window, cx| {
-                            this.reload_from_disk(id, window, cx)
-                        },
-                    )))
-                    .child(subwy_button("keep-mine", "Keep mine", cx).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.keep_mine(id, cx)),
-                    )),
-            )
+            .child(message)
+            .child(div().flex().gap(z(8., cx)).children(buttons));
+        Some(banner)
     }
 
     /// Opens `path` with the cursor at `line` and `column` (zero-based), as a normal tab; for search
@@ -2544,9 +2568,7 @@ impl Render for EditorTabs {
         };
         let banner = self
             .active_tab()
-            .filter(|t| t.conflict.is_some())
-            .map(|t| t.editor.entity_id())
-            .map(|id| self.render_banner(id, cx));
+            .and_then(|tab| self.render_banner(tab, cx));
         div()
             .track_focus(&self.focus_handle)
             .flex_1()

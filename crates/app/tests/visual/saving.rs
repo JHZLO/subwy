@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use gpui_kit::ClipboardItem;
+use gpui_kit::{ClipboardItem, test::TestWindowExt as _};
 
 use crate::check::Check;
 
@@ -12,6 +12,7 @@ pub fn run(check: &mut Check) {
     saves_once_typing_pauses(check);
     saves_as_subwy_quits(check);
     pasted_returns_save_as_the_files_line_ending(check);
+    mixed_line_endings_convert_to_lf(check);
 }
 
 /// Typing that stops for a moment is saved, so a crash loses at most that moment.
@@ -117,4 +118,44 @@ fn pasted_returns_save_as_the_files_line_ending(check: &mut Check) {
     let saved =
         check.wait_until(|_| fs::read(&lf).is_ok_and(|bytes| bytes == b"one\ntwo\nthree\nend\n"));
     check.expect_eq("a paste saves with an LF file's line ending", saved, true);
+}
+
+/// A file with both `\n` and `\r\n` opens read-only under a banner; its button writes the file with
+/// `\n` alone and typing works again.
+fn mixed_line_endings_convert_to_lf(check: &mut Check) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = dir.path().join("a.md");
+    fs::write(&a, "one\ntwo\r\nthree\n").expect("write");
+    let window = check.open(Some(dir.path()));
+
+    // Rows: the folder, a.md.
+    check.keys(window, "down down enter");
+    check.cx.simulate_input(window, "x");
+    let text = check.workspace(window, |w, cx| w.active_text(cx));
+    check.expect_eq(
+        "a file with mixed line endings takes no typing",
+        text,
+        Some("one\ntwo\nthree\n".to_string()),
+    );
+    check.shot(window, "saving-1-mixed-line-endings");
+
+    // From the tree: the button also brings the keyboard back to the editor.
+    check.keys(window, "cmd-1");
+    check
+        .cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("convert-to-lf", cx);
+        })
+        .expect("window");
+    let saved = check.wait_until(|_| fs::read(&a).is_ok_and(|bytes| bytes == b"one\ntwo\nthree\n"));
+    check.expect_eq("converting writes the file with LF alone", saved, true);
+    check.cx.simulate_input(window, "x");
+    let text = check.workspace(window, |w, cx| w.active_text(cx));
+    check.expect_eq(
+        "a converted file takes typing",
+        text,
+        Some("xone\ntwo\nthree\n".to_string()),
+    );
+    check.shot(window, "saving-2-converted-to-lf");
 }
