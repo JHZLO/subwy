@@ -354,8 +354,8 @@ impl PendingPicture {
 
     fn create(
         path: PathBuf,
-        mut source: impl io::Read,
         permissions: Option<std::fs::Permissions>,
+        write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
     ) -> io::Result<Self> {
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let mut file = std::fs::OpenOptions::new()
@@ -364,7 +364,7 @@ impl PendingPicture {
             .mode(permissions.as_ref().map_or(0o666, |p| p.mode()))
             .open(&path)?;
         let result = (|| {
-            io::copy(&mut source, &mut file)?;
+            write(&mut file)?;
             if let Some(permissions) = permissions {
                 file.set_permissions(permissions)?;
             }
@@ -398,6 +398,9 @@ impl PendingPicture {
             && now.len() == original.len()
             && now.mtime() == original.mtime()
             && now.mtime_nsec() == original.mtime_nsec()
+            // Finder tags change ctime even when the image bytes stay the same.
+            && now.ctime() == original.ctime()
+            && now.ctime_nsec() == original.ctime_nsec()
             && let Err(err) = std::fs::remove_file(path)
         {
             eprintln!("subwy: could not discard a pending image: {err}");
@@ -419,7 +422,7 @@ pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<
     let mut n = 1;
     loop {
         let path = dir.join(format!("{stem}-{n}.{ext}"));
-        match PendingPicture::create(path, bytes, None) {
+        match PendingPicture::create(path, None, |file| file.write_all(bytes)) {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => n += 1,
             result => return result,
         }
@@ -448,9 +451,34 @@ pub fn place_picture(dir: &Path, picture: &Path) -> Result<PendingPicture, NameE
     let path = images.join(free_name(&images, &name, EntryKind::File));
     Ok(PendingPicture::create(
         path,
-        source,
         Some(meta.permissions()),
+        |file| copy_picture(&source, file),
     )?)
+}
+
+#[cfg(target_os = "macos")]
+fn copy_picture(source: &std::fs::File, destination: &mut std::fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: both files stay open for the call. A null state asks macOS to manage it.
+    // Copy through the exclusive descriptor so no second path lookup can overwrite a file.
+    let result = unsafe {
+        libc::fcopyfile(
+            source.as_raw_fd(),
+            destination.as_raw_fd(),
+            std::ptr::null_mut(),
+            libc::COPYFILE_DATA | libc::COPYFILE_XATTR,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_picture(mut source: &std::fs::File, destination: &mut std::fs::File) -> io::Result<()> {
+    io::copy(&mut source, destination).map(drop)
 }
 
 /// The path a file should be written to: a symlink's target, so saving never replaces the link.
@@ -1346,6 +1374,85 @@ mod tests {
             "b"
         );
         assert!(outside.is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn dropped_pictures_keep_finder_tags_and_binary_attributes() {
+        use std::process::Command;
+
+        let root = tempfile::tempdir().unwrap();
+        let notes = root.path().join("notes");
+        let source = root.path().join("photo.png");
+        write(&source, "image");
+        // Binary property list containing the Finder tag "Blue" with color index 4.
+        let tags = "com.apple.metadata:_kMDItemUserTags";
+        let attributes = [
+            (
+                tags,
+                "62706c6973743030a10156426c75650a34080a0000000000000101000000000000000200000000000000000000000000000011",
+            ),
+            ("com.example.picture", "ff000102"),
+        ];
+        let set = |path: &Path, name: &str, hex: &str| {
+            assert!(
+                Command::new("/usr/bin/xattr")
+                    .args(["-wx", name, hex])
+                    .arg(path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        let read = |path: &Path, name: &str| {
+            let result = Command::new("/usr/bin/xattr")
+                .args(["-px", name])
+                .arg(path)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "missing {name} on {}",
+                path.display()
+            );
+            result.stdout
+        };
+        for (name, value) in attributes {
+            set(&source, name, value);
+        }
+        // macOS may rewrite the quarantine timestamp and agent during a native copy.
+        let quarantine = "com.apple.quarantine";
+        set(
+            &source,
+            quarantine,
+            "303038313b36353030303030303b53756277793b",
+        );
+        let writable = source.metadata().unwrap().permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&source, readonly).unwrap();
+        let picture = place_picture(&notes, &source).unwrap();
+        std::fs::set_permissions(&source, writable).unwrap();
+        let copy = notes.join(&picture.relative);
+        picture.keep();
+        assert!(copy.metadata().unwrap().permissions().readonly());
+        for (name, _) in attributes {
+            assert_eq!(read(&copy, name), read(&source, name));
+        }
+        assert!(!read(&copy, quarantine).is_empty());
+        let canceled = place_picture(&notes, &source).unwrap();
+        let canceled_path = notes.join(&canceled.relative);
+        drop(canceled);
+        assert!(!canceled_path.exists());
+        let pending = place_picture(&notes, &source).unwrap();
+        let changed = notes.join(&pending.relative);
+        set(&changed, "com.example.picture", "0001");
+        drop(pending);
+        assert!(changed.is_file());
+        assert_ne!(
+            read(&changed, "com.example.picture"),
+            read(&source, "com.example.picture")
+        );
     }
 
     #[test]
