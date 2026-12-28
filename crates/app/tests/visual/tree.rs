@@ -614,7 +614,9 @@ fn drop_from_finder(check: &mut Check, window: AnyWindowHandle, file: &Path, at:
 fn open_in_terminal(check: &mut Check) {
     let fixture = fixture();
     let window = open_light(check, fixture.path());
+    check.keys(window, "alt-f12 cmd-w");
     let before = check.workspace(window, |w, cx| w.terminal_tabs(cx));
+    check.expect_eq("the last shell closed", before, 0);
     // Open in Terminal is the last line of the docs row's menu.
     right_click(check, window, 100., row_y(1));
     check.keys(window, "up enter");
@@ -629,6 +631,10 @@ fn open_in_terminal(check: &mut Check) {
         lines.iter().any(|line| line.ends_with("/docs"))
     });
     check.expect_eq("the shell runs in the row's folder", here, true);
+    right_click(check, window, 100., row_y(1));
+    check.keys(window, "up enter");
+    let count = check.workspace(window, |w, cx| w.terminal_tabs(cx));
+    check.expect_eq("a second request adds one shell", count, 2);
 }
 
 /// Enter on a binary file hands it to its own app instead of refusing it; Space only says what it

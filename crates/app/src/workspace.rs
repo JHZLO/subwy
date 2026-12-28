@@ -678,7 +678,7 @@ impl Workspace {
                 }
             }
             _ if crate::settings(cx).terminal_on_start => {
-                self.show_terminal(window, cx);
+                self.show_terminal(None, window, cx);
             }
             _ => {}
         }
@@ -1509,7 +1509,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if self.show_terminal(window, cx).is_some() {
+        if self.show_terminal(None, window, cx).is_some() {
             self.focus_terminal(window, cx);
         }
         cx.notify();
@@ -1518,7 +1518,7 @@ impl Workspace {
     /// Cmd+T, as in IntelliJ's terminal: a new shell in its own tab, in front and with the keyboard.
     fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
         let existed = self.terminal.is_some();
-        let Some(view) = self.show_terminal(window, cx).map(|t| t.view.clone()) else {
+        let Some(view) = self.show_terminal(None, window, cx).map(|t| t.view.clone()) else {
             return;
         };
         // A terminal that was just started already has its first tab.
@@ -1534,10 +1534,14 @@ impl Workspace {
         let Some(dir) = self.folders(cx).and_then(|folders| folders.absolute(rel)) else {
             return;
         };
-        let Some(view) = self.show_terminal(window, cx).map(|t| t.view.clone()) else {
+        let existed = self.terminal.is_some();
+        let Some(view) = self
+            .show_terminal(Some(&dir), window, cx)
+            .map(|t| t.view.clone())
+        else {
             return;
         };
-        if view.update(cx, |tabs, cx| tabs.add_in(&dir, window, cx)) {
+        if !existed || view.update(cx, |tabs, cx| tabs.add_in(&dir, window, cx)) {
             self.focus_terminal(window, cx);
         }
         cx.notify();
@@ -1545,11 +1549,18 @@ impl Workspace {
 
     /// Shows the terminal, starting a shell in the open folder when there is none. None when no
     /// folder is open or the shell could not start.
-    fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<&Terminal> {
+    fn show_terminal(
+        &mut self,
+        initial_dir: Option<&Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<&Terminal> {
         self.end_focus_mode(cx);
         if self.terminal.is_none() {
-            let root = self.root(cx)?;
-            if !self.start_terminal(&[root], &[], 0, window, cx) {
+            let dir = initial_dir
+                .map(Path::to_path_buf)
+                .or_else(|| self.root(cx))?;
+            if !self.start_terminal(&[dir], &[], 0, window, cx) {
                 return None;
             }
         }
