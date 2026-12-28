@@ -211,6 +211,15 @@ struct PendingOpen {
     cursor: Option<(u32, u32)>,
 }
 
+#[derive(PartialEq)]
+struct PictureTarget {
+    editor: EntityId,
+    path: PathBuf,
+    edits: u64,
+    selection: Range<usize>,
+    last_occurrence: Option<Range<usize>>,
+}
+
 /// What a word count was taken of: the editor, its edits, its length and the selection.
 type CountedOf = (EntityId, u64, usize, Range<usize>);
 
@@ -2034,6 +2043,7 @@ impl EditorTabs {
             .file_stem()
             .map_or("image".into(), |s| s.to_string_lossy().into_owned());
         let shown = tab.path.clone();
+        let target = self.picture_target(tab, cx);
         let write = cx.background_executor().spawn(async move {
             fs::write_new(&dir, &stem, image.format.extension(), &image.bytes)
         });
@@ -2044,7 +2054,7 @@ impl EditorTabs {
                     Ok(path) => {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         let link = markdown::image_link(&format!("{}/{name}", markdown::IMAGE_DIR));
-                        editor.update(cx, |state, cx| state.replace(link, window, cx));
+                        this.insert_picture_links(target, link, window, cx);
                     }
                     Err(err) => this.error = Some(format!("{}: {err}", shown.display())),
                 }
@@ -2052,6 +2062,40 @@ impl EditorTabs {
             });
         })
         .detach();
+    }
+
+    fn picture_target(&self, tab: &Tab, cx: &App) -> PictureTarget {
+        PictureTarget {
+            editor: tab.editor.entity_id(),
+            path: self.abs(&tab.path),
+            edits: tab.edits,
+            selection: tab.editor.read(cx).selected_range(),
+            last_occurrence: self
+                .occurrences
+                .as_ref()
+                .filter(|run| run.editor == tab.editor.entity_id())
+                .and_then(|run| run.additional.last().cloned()),
+        }
+    }
+
+    fn insert_picture_links(
+        &mut self,
+        target: PictureTarget,
+        links: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab()
+            && !tab.read_only
+            && self.picture_target(tab, cx) == target
+        {
+            tab.editor
+                .update(cx, |state, cx| state.replace(links, window, cx));
+        } else {
+            self.error =
+                Some("The document or selection changed. Image links were not inserted.".into());
+            cx.emit(TabsChanged);
+        }
     }
 
     /// Pictures from Finder dropped on a Markdown tab: each linked at the caret, one per line,
@@ -2072,10 +2116,10 @@ impl EditorTabs {
         if paths.is_empty() || !paths.iter().all(|path| markdown::is_picture(path)) {
             return false;
         }
-        let editor = tab.editor.clone();
         let file = self.abs(&tab.path);
         let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
         let shown = tab.path.clone();
+        let target = self.picture_target(tab, cx);
         let paths = paths.to_vec();
         let place = cx.background_executor().spawn(async move {
             paths
@@ -2092,7 +2136,7 @@ impl EditorTabs {
                             .iter()
                             .map(|path| markdown::image_link(path.as_str()))
                             .collect();
-                        editor.update(cx, |state, cx| state.replace(links.join("\n"), window, cx));
+                        this.insert_picture_links(target, links.join("\n"), window, cx);
                     }
                     Err(err) => this.error = Some(format!("{}: {err}", shown.display())),
                 }
@@ -2833,6 +2877,56 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("subwy-{name}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[gpui_kit::test]
+    fn pending_operations_preserve_new_edits(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::AppContext as _;
+        use subwy_project::folders::Folders;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.md");
+        std::fs::write(&path, "saved").unwrap();
+        cx.update(crate::init);
+        let cx = cx.add_empty_window();
+        let tabs = cx.update(|window, cx| {
+            let tabs =
+                cx.new(|cx| super::EditorTabs::new(Folders::single(dir.path().to_owned()), cx));
+            tabs.update(cx, |tabs, cx| {
+                let tab = tabs.new_tab(
+                    "a.md".into(),
+                    false,
+                    fs::read_text(&path).unwrap(),
+                    window,
+                    cx,
+                );
+                let id = tab.editor.entity_id();
+                let stamp = tab.stamp;
+                tabs.tabs.push(tab);
+                tabs.active = Some(0);
+                let target = tabs.picture_target(&tabs.tabs[0], cx);
+                tabs.tabs[0]
+                    .editor
+                    .update(cx, |state, cx| state.set_selected_range(0..5, cx));
+                tabs.insert_picture_links(target, "link".into(), window, cx);
+                assert_eq!(tabs.tabs[0].editor.read(cx).value(), "saved");
+                tabs.reload_from_disk(id, window, cx);
+                tabs.tabs[0]
+                    .editor
+                    .update(cx, |state, cx| state.replace("new", window, cx));
+                tabs.tabs[0].dirty = true;
+                tabs.tabs[0].edits += 1;
+                tabs.finish_save(id, 0, true, false, Saved::Written(stamp), window, cx);
+                assert!(tabs.active_tab().unwrap().dirty);
+            });
+            tabs
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let tab = tabs.read(cx).active_tab().unwrap();
+            assert_eq!(tab.editor.read(cx).value(), "new");
+            assert!(tab.dirty);
+            assert!(tab.conflict.is_some());
+        });
     }
 
     #[test]
