@@ -106,55 +106,13 @@ impl Tab {
     }
 }
 
-/// What Ctrl+G has selected in one editor: where it began, the ranges it added in order, and
+/// What Ctrl+G has selected in one editor: where it began, where it stopped, and
 /// whether it matches whole words (it began from a caret).
 struct Occurrences {
     editor: EntityId,
     first: Range<usize>,
-    additional: Vec<Range<usize>>,
+    last: Range<usize>,
     whole_word: bool,
-}
-
-impl Occurrences {
-    fn last(&self) -> &Range<usize> {
-        self.additional.last().unwrap_or(&self.first)
-    }
-
-    // gpui-kit's native paste distributes one line per selection but keeps CR.
-    // Apply the normalized lines in one edit so Undo restores all the words.
-    fn distribute(
-        &self,
-        state: &mut EditorState,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<EditorState>,
-    ) -> bool {
-        if text.matches('\n').count() != self.additional.len() {
-            return false;
-        }
-        let mut ranges = self.additional.clone();
-        ranges.push(self.first.clone());
-        ranges.sort_by_key(|range| range.start);
-        let start = ranges[0].start;
-        let mut end = start;
-        let mut replacement = String::new();
-        let mut cursors = Vec::new();
-        for (range, line) in ranges.into_iter().zip(text.split('\n')) {
-            if range.start < end || range.end > state.text().len() {
-                return false;
-            }
-            replacement.push_str(&state.text().slice(end..range.start).to_string());
-            replacement.push_str(line);
-            cursors.push(start + replacement.len());
-            end = range.end;
-        }
-        state.set_selected_range(start..end, cx);
-        state.replace(replacement, window, cx);
-        for at in cursors.into_iter().rev().skip(1) {
-            state.add_selection(at..at, cx);
-        }
-        true
-    }
 }
 
 /// The scheme of the URI a Markdown link's target rides in, from the editor's Cmd+click to
@@ -1997,28 +1955,28 @@ impl EditorTabs {
         if let Some(clipboard) = item.text() {
             let state = editor.read(cx);
             let selection = state.selected_range();
-            // Ctrl+G's selections each take the paste, as gpui-kit spreads it.
-            let multiple = self.occurrences.as_ref().filter(|run| {
-                run.editor == editor.entity_id()
-                    && run.first == selection
-                    && !run.additional.is_empty()
-            });
+            let mut selections = state.selections();
+            let multiple = selections.len() > 1;
             let selected = state.text().slice(selection).to_string();
             let link = is_markdown
                 .then(|| markdown::link_paste(&selected, &clipboard))
                 .flatten();
             if let Some(text) = link
-                .filter(|_| multiple.is_none())
+                .filter(|_| !multiple)
                 .or_else(|| fs::lf_text(&clipboard))
             {
                 cx.stop_propagation();
                 editor.update(cx, |state, cx| {
-                    if multiple.is_some_and(|run| run.distribute(state, &text, window, cx)) {
+                    // Match native paste order and let the editor record every selection for Undo.
+                    if multiple && text.split_terminator('\n').count() == selections.len() {
+                        selections.sort_by_key(|(range, _)| range.start);
+                        let ranges = selections.into_iter().map(|(range, _)| range);
+                        state.replace_ranges(ranges.zip(text.split_terminator('\n')), window, cx);
                         return;
                     }
                     state.replace(text, window, cx);
                     // Brings the caret into view after a long paste, as gpui-kit's paste does.
-                    if multiple.is_none() {
+                    if !multiple {
                         let at = state.cursor_position();
                         state.set_cursor_position(at, window, cx);
                     }
@@ -2286,7 +2244,7 @@ impl EditorTabs {
             self.occurrences = Some(Occurrences {
                 editor: id,
                 first: word.clone(),
-                additional: Vec::new(),
+                last: word.clone(),
                 whole_word: true,
             });
             editor.update(cx, |state, cx| state.set_selected_range(word, cx));
@@ -2297,18 +2255,18 @@ impl EditorTabs {
         let run = self.occurrences.take().filter(|run| {
             run.editor == id
                 && run.first == selection
-                && text.get(run.last().clone()) == text.get(selection.clone())
+                && text.get(run.last.clone()) == text.get(selection.clone())
         });
         let mut run = run.unwrap_or(Occurrences {
             editor: id,
             first: selection.clone(),
-            additional: Vec::new(),
+            last: selection.clone(),
             whole_word: false,
         });
-        if let Some(next) = lines::next_occurrence(&text, run.last().clone(), run.whole_word)
+        if let Some(next) = lines::next_occurrence(&text, run.last.clone(), run.whole_word)
             && next != run.first
         {
-            run.additional.push(next.clone());
+            run.last = next.clone();
             editor.update(cx, |state, cx| state.add_selection(next, cx));
         }
         self.occurrences = Some(run);

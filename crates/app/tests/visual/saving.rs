@@ -43,6 +43,25 @@ fn pastes_over_occurrences(check: &mut Check) {
         text.as_deref(),
         Some("word word"),
     );
+    check.cx.simulate_input(window, "x");
+    let text = check.workspace(window, |w, cx| w.active_text(cx));
+    check.expect_eq(
+        "undo restores separate selections",
+        text.as_deref(),
+        Some("x x"),
+    );
+    check.keys(window, "cmd-a");
+    check.cx.simulate_input(window, "word word");
+    check
+        .cx
+        .write_to_clipboard(ClipboardItem::new_string("one\r\ntwo\r\n".into()));
+    check.keys(window, "cmd-up right ctrl-g ctrl-g cmd-v");
+    let text = check.workspace(window, |w, cx| w.active_text(cx));
+    check.expect_eq(
+        "a final CRLF terminates the second line",
+        text.as_deref(),
+        Some("one two"),
+    );
     // Compare with native LF paste: moving down can add a cursor for each match.
     let mut paste_below = |clipboard: &str| {
         check
