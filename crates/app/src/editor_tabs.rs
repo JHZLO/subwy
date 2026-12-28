@@ -1139,7 +1139,7 @@ impl EditorTabs {
                     tab.dirty = false;
                 }
                 self.error = None;
-                if then_close {
+                if then_close && tab.edits == edits {
                     self.close_now(index, window, cx);
                 }
             }
