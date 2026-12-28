@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, WindowExt as _,
     button::Button,
@@ -105,13 +106,55 @@ impl Tab {
     }
 }
 
-/// What Ctrl+G has selected in one editor: where it began, the occurrence it added last, and
+/// What Ctrl+G has selected in one editor: where it began, the ranges it added in order, and
 /// whether it matches whole words (it began from a caret).
 struct Occurrences {
     editor: EntityId,
     first: Range<usize>,
-    last: Range<usize>,
+    additional: Vec<Range<usize>>,
     whole_word: bool,
+}
+
+impl Occurrences {
+    fn last(&self) -> &Range<usize> {
+        self.additional.last().unwrap_or(&self.first)
+    }
+
+    // gpui-kit's native paste distributes one line per selection but keeps CR.
+    // Apply the normalized lines in one edit so Undo restores all the words.
+    fn distribute(
+        &self,
+        state: &mut EditorState,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) -> bool {
+        if text.matches('\n').count() != self.additional.len() {
+            return false;
+        }
+        let mut ranges = self.additional.clone();
+        ranges.push(self.first.clone());
+        ranges.sort_by_key(|range| range.start);
+        let start = ranges[0].start;
+        let mut end = start;
+        let mut replacement = String::new();
+        let mut cursors = Vec::new();
+        for (range, line) in ranges.into_iter().zip(text.split('\n')) {
+            if range.start < end || range.end > state.text().len() {
+                return false;
+            }
+            replacement.push_str(&state.text().slice(end..range.start).to_string());
+            replacement.push_str(line);
+            cursors.push(start + replacement.len());
+            end = range.end;
+        }
+        state.set_selected_range(start..end, cx);
+        state.replace(replacement, window, cx);
+        for at in cursors.into_iter().rev().skip(1) {
+            state.add_selection(at..at, cx);
+        }
+        true
+    }
 }
 
 /// The scheme of the URI a Markdown link's target rides in, from the editor's Cmd+click to
@@ -862,6 +905,11 @@ impl EditorTabs {
                 if this.active_tab().is_some_and(|t| t.editor == editor) {
                     let lines = this.active_lines(cx);
                     let selection = editor.read(cx).selected_range();
+                    if this.occurrences.as_ref().is_some_and(|run| {
+                        run.editor == editor.entity_id() && run.first != selection
+                    }) {
+                        this.occurrences = None;
+                    }
                     if lines != this.last_lines || selection != this.last_selection {
                         this.last_lines = lines;
                         this.last_selection = selection;
@@ -897,6 +945,13 @@ impl EditorTabs {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| &t.editor == editor) {
+            if self
+                .occurrences
+                .as_ref()
+                .is_some_and(|run| run.editor == editor.entity_id())
+            {
+                self.occurrences = None;
+            }
             tab.dirty = true;
             tab.pass_through = false;
             tab.edits += 1;
@@ -1915,24 +1970,30 @@ impl EditorTabs {
             let state = editor.read(cx);
             let selection = state.selected_range();
             // Ctrl+G's selections each take the paste, as gpui-kit spreads it.
-            let several = self
-                .occurrences
-                .as_ref()
-                .is_some_and(|run| run.editor == editor.entity_id() && run.first == selection);
+            let multiple = self.occurrences.as_ref().filter(|run| {
+                run.editor == editor.entity_id()
+                    && run.first == selection
+                    && !run.additional.is_empty()
+            });
             let selected = state.text().slice(selection).to_string();
             let link = is_markdown
                 .then(|| markdown::link_paste(&selected, &clipboard))
                 .flatten();
             if let Some(text) = link
+                .filter(|_| multiple.is_none())
                 .or_else(|| fs::lf_text(&clipboard))
-                .filter(|_| !several)
             {
                 cx.stop_propagation();
                 editor.update(cx, |state, cx| {
+                    if multiple.is_some_and(|run| run.distribute(state, &text, window, cx)) {
+                        return;
+                    }
                     state.replace(text, window, cx);
                     // Brings the caret into view after a long paste, as gpui-kit's paste does.
-                    let at = state.cursor_position();
-                    state.set_cursor_position(at, window, cx);
+                    if multiple.is_none() {
+                        let at = state.cursor_position();
+                        state.set_cursor_position(at, window, cx);
+                    }
                 });
             }
             return;
@@ -2168,7 +2229,7 @@ impl EditorTabs {
             self.occurrences = Some(Occurrences {
                 editor: id,
                 first: word.clone(),
-                last: word.clone(),
+                additional: Vec::new(),
                 whole_word: true,
             });
             editor.update(cx, |state, cx| state.set_selected_range(word, cx));
@@ -2179,18 +2240,18 @@ impl EditorTabs {
         let run = self.occurrences.take().filter(|run| {
             run.editor == id
                 && run.first == selection
-                && text.get(run.last.clone()) == text.get(selection.clone())
+                && text.get(run.last().clone()) == text.get(selection.clone())
         });
         let mut run = run.unwrap_or(Occurrences {
             editor: id,
             first: selection.clone(),
-            last: selection.clone(),
+            additional: Vec::new(),
             whole_word: false,
         });
-        if let Some(next) = lines::next_occurrence(&text, run.last.clone(), run.whole_word)
+        if let Some(next) = lines::next_occurrence(&text, run.last().clone(), run.whole_word)
             && next != run.first
         {
-            run.last = next.clone();
+            run.additional.push(next.clone());
             editor.update(cx, |state, cx| state.add_selection(next, cx));
         }
         self.occurrences = Some(run);
@@ -2546,6 +2607,7 @@ impl Render for EditorTabs {
             .capture_action(
                 cx.listener(|this, _: &MoveUp, window, cx| this.past_edge(false, window, cx)),
             )
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.occurrences = None))
             .capture_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::delete_indent))
             .on_action(cx.listener(Self::duplicate_line))
@@ -2557,7 +2619,9 @@ impl Render for EditorTabs {
             .on_action(cx.listener(Self::sort_lines))
             .on_action(cx.listener(Self::extend_selection))
             .on_action(cx.listener(Self::shrink_selection))
-            // Escape drops the extra selections, and with them Ctrl+G's run.
+            // These actions change the cursor set without moving the primary selection.
+            .capture_action(cx.listener(|this, _: &AddCursorAbove, _, _| this.occurrences = None))
+            .capture_action(cx.listener(|this, _: &AddCursorBelow, _, _| this.occurrences = None))
             .capture_action(cx.listener(|this, _: &Escape, _, _| this.occurrences = None))
             .on_action(
                 cx.listener(|this, _: &MoveLineUp, window, cx| this.move_line(true, window, cx)),

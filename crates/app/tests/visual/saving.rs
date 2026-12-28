@@ -13,6 +13,58 @@ pub fn run(check: &mut Check) {
     saves_as_subwy_quits(check);
     pasted_returns_save_as_the_files_line_ending(check);
     mixed_line_endings_convert_to_lf(check);
+    pastes_over_occurrences(check);
+}
+
+fn pastes_over_occurrences(check: &mut Check) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("note.md");
+    fs::write(&file, "word end\n").unwrap();
+    let window = check.open(Some(dir.path()));
+    check
+        .cx
+        .write_to_clipboard(ClipboardItem::new_string("one\r\ntwo".into()));
+    check.keys(window, "down down enter right ctrl-g cmd-v cmd-s");
+    let saved = check.wait_until(|_| fs::read(&file).is_ok_and(|bytes| bytes == b"one\ntwo end\n"));
+    check.expect_eq("Ctrl+G paste keeps LF endings", saved, true);
+    check.keys(window, "cmd-a");
+    check.cx.simulate_input(window, "word word");
+    check.keys(window, "cmd-up right ctrl-g ctrl-g cmd-v");
+    let text = check.workspace(window, |w, cx| w.active_text(cx));
+    check.expect_eq(
+        "Ctrl+G distributes CRLF lines",
+        text.as_deref(),
+        Some("one two"),
+    );
+    check.keys(window, "cmd-z");
+    let text = check.workspace(window, |w, cx| w.active_text(cx));
+    check.expect_eq(
+        "one undo restores both words",
+        text.as_deref(),
+        Some("word word"),
+    );
+    // Compare with native LF paste: moving down can add a cursor for each match.
+    let mut paste_below = |clipboard: &str| {
+        check
+            .cx
+            .write_to_clipboard(ClipboardItem::new_string(clipboard.into()));
+        check.keys(window, "cmd-a");
+        check.cx.simulate_input(window, "word word\nxxxx");
+        check.keys(window, "cmd-up right ctrl-g ctrl-g cmd-alt-down cmd-v");
+        check.workspace(window, |w, cx| w.active_text(cx)).unwrap()
+    };
+    let native = paste_below("one\ntwo");
+    let normalized = paste_below("one\r\ntwo");
+    check.expect_eq(
+        "paste reaches additional cursors",
+        native.matches("one\ntwo").count() > 2,
+        true,
+    );
+    check.expect_eq(
+        "added cursors receive the same paste for CRLF",
+        normalized,
+        native,
+    );
 }
 
 /// Typing that stops for a moment is saved, so a crash loses at most that moment.
