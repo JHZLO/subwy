@@ -14,6 +14,22 @@ const FIRST_ROW: f32 = 38. + 34.;
 const ROW: f32 = 22.;
 
 pub fn run(check: &mut Check) {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.md"), "original").unwrap();
+    let window = check.open(Some(root.path()));
+    check.keys(window, "down down enter cmd-w");
+    let added = other.path().canonicalize().unwrap();
+    check.update_workspace(window, move |w, window, cx| w.add_folder(added, window, cx));
+    check.keys(window, "cmd-shift-t");
+    let restored = check.wait_until(|check| {
+        check
+            .workspace(window, |w, cx| w.active_text(cx))
+            .as_deref()
+            == Some("original")
+    });
+    check.expect_eq("closed tabs follow the first folder", restored, true);
+
     let first = fixture();
     let first_root = first.path().canonicalize().expect("root");
     let second = tempfile::tempdir().expect("temp dir");

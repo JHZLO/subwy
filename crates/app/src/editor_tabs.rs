@@ -330,6 +330,13 @@ impl EditorTabs {
             tab.path = path;
         }
         let old = std::mem::replace(&mut self.folders, folders.clone());
+        self.closed.retain_mut(|tab| {
+            let Some(path) = moved(&old, &tab.path) else {
+                return false;
+            };
+            tab.path = path;
+            true
+        });
         self.pending
             .retain_mut(|open| match moved(&old, &open.path) {
                 Some(path) => {
