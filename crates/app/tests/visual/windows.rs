@@ -20,11 +20,9 @@ pub fn run(check: &mut Check) {
     // A folder from outside (the command line, Finder) gets its own window.
     let first = check.open(Some(&notes_root));
     let before = windows(check);
-    let second = check
-        .cx
-        .update(|cx| workspace::open_path(&code_root, cx))
-        .expect("a window");
+    let second = check.cx.update(|cx| workspace::open_path(&code_root, cx));
     check.cx.run_until_parked();
+    let second = smol::block_on(second).expect("a window");
     let count = windows(check).len();
     check.expect_eq(
         "a second folder opens a new window",
@@ -40,6 +38,8 @@ pub fn run(check: &mut Check) {
 
     // The same folder again brings its window forward instead of opening another.
     let used = check.cx.update(|cx| workspace::open_path(&notes_root, cx));
+    check.cx.run_until_parked();
+    let used = smol::block_on(used);
     check.expect_eq("an open folder comes forward", used, Some(first));
     let count = windows(check).len();
     check.expect_eq("and no window is added", count, before.len() + 1);
@@ -49,6 +49,7 @@ pub fn run(check: &mut Check) {
         .cx
         .update(|cx| workspace::open_path(&notes_root.join("docs/notes.md"), cx));
     check.cx.run_until_parked();
+    let used = smol::block_on(used);
     check.expect_eq("a file goes to its folder's window", used, Some(first));
     let active = check.workspace(first, |w, cx| w.active_file(cx));
     check.expect_eq(
@@ -76,6 +77,7 @@ pub fn run(check: &mut Check) {
         .cx
         .update(|cx| workspace::open_folder_from(other_root.clone(), empty, cx));
     check.cx.run_until_parked();
+    let used = smol::block_on(used);
     check.expect_eq("an empty window takes the chosen folder", used, Some(empty));
     let root = check.workspace(empty, |w, cx| w.root(cx));
     check.expect_eq("and shows it", root, Some(other_root));
@@ -86,6 +88,7 @@ pub fn run(check: &mut Check) {
         .cx
         .update(|cx| workspace::open_folder_from(another_root.clone(), first, cx));
     check.cx.run_until_parked();
+    let used = smol::block_on(used);
     let added = new_windows(check, &before);
     check.expect_eq(
         "a window with a folder opens the chosen one in a new window",
@@ -99,7 +102,7 @@ pub fn run(check: &mut Check) {
     check.keys(second, "down down right");
     check
         .cx
-        .update(|cx| workspace::open_path(&code_root.join("src/main.rs"), cx));
+        .update(|cx| workspace::open_path(&code_root.join("src/main.rs"), cx).detach());
     check.cx.run_until_parked();
     check.cx.advance_clock(Duration::from_secs(2));
     check.cx.run_until_parked();
@@ -141,7 +144,7 @@ pub fn run(check: &mut Check) {
     std::fs::write(session::default_path(), file).expect("session file");
     check
         .cx
-        .update(|cx| workspace::open_at_start(Vec::new(), cx));
+        .update(|cx| workspace::open_at_start(Vec::new(), cx).detach());
     check.cx.run_until_parked();
     // An empty window left open would take the first folder, so look through every window.
     let all = windows(check);
@@ -166,7 +169,40 @@ pub fn run(check: &mut Check) {
             Some(PathBuf::from("src/main.rs")),
         );
         check.shot(code_again, "windows-2-restored");
+        drop_two_files(check, code_again);
     }
+}
+
+fn drop_two_files(check: &mut Check, window: AnyWindowHandle) {
+    use gpui_kit::{ExternalPaths, FileDropEvent, point, px};
+    let outside = fixture();
+    let root = outside.path().canonicalize().unwrap();
+    let before = windows(check);
+    let paths = ExternalPaths(vec![root.join("README.md"), root.join(".gitignore")].into());
+    let (width, _) = check.window_size(window);
+    let position = point(px(width * 0.6), px(200.));
+    check
+        .cx
+        .simulate_event(window, FileDropEvent::Entered { position, paths });
+    check
+        .cx
+        .simulate_event(window, FileDropEvent::Pending { position });
+    check
+        .cx
+        .simulate_event(window, FileDropEvent::Submit { position });
+    check.cx.run_until_parked();
+    let added = new_windows(check, &before);
+    check.expect_eq("two dropped files share one new window", added.len(), 1);
+    check.cx.advance_clock(Duration::from_secs(2));
+    check.cx.run_until_parked();
+    let saved = session::load(&session::default_path());
+    let mut tabs = tab_paths(saved.window(&root));
+    tabs.sort();
+    check.expect_eq(
+        "both dropped files open in that window",
+        tabs,
+        vec![PathBuf::from(".gitignore"), PathBuf::from("README.md")],
+    );
 }
 
 fn windows(check: &mut Check) -> Vec<AnyWindowHandle> {

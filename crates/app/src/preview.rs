@@ -447,14 +447,6 @@ struct HideLines {
     hide: bool,
 }
 
-impl IntoElement for HideLines {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 impl Element for HideLines {
     type RequestLayoutState = ();
     type PrepaintState = ();

@@ -13,9 +13,7 @@ subwy-project = { path = "crates/project" }
 alacritty_terminal = "=0.26.0"
 # Already in the graph through gpui-kit: the result its editor's go to definition hook returns.
 anyhow = "1"
-gpui-kit = "=0.9.1"
-# This Mac has only the Command Line Tools (no Xcode metal compiler), so shaders compile at startup.
-gpui-pre-platform = { version = "=0.3.12", features = ["runtime_shaders"] }
+gpui-kit = "=1.2.0"
 ignore = "0.4"
 # Already in the graph (gpui, notify); asks macOS which folder a terminal tab's shell is in.
 libc = "0.2"

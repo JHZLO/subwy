@@ -1721,7 +1721,7 @@ impl EditorTabs {
             Some(Link::File(path)) if path.is_file() => match self.folders.relative(&path) {
                 Some(rel) => self.open(&rel, false, window, cx),
                 None => cx.defer(move |cx| {
-                    crate::workspace::open_path(&path, cx);
+                    crate::workspace::open_path(&path, cx).detach();
                 }),
             },
             _ => {}
@@ -2615,10 +2615,14 @@ fn folded_corner(size: Pixels, color: Hsla) -> impl IntoElement {
         |_, _, _| {},
         move |bounds, _, window, _| {
             let (right, top) = (bounds.right(), bounds.top());
-            let mut corner = gpui_kit::Path::new(point(right - size, top));
+            let mut corner = PathBuilder::fill();
+            corner.move_to(point(right - size, top));
             corner.line_to(point(right, top));
             corner.line_to(point(right, top + size));
-            window.paint_path(corner, color);
+            corner.close();
+            if let Ok(path) = corner.build() {
+                window.paint_path(path, color);
+            }
         },
     )
     .absolute()

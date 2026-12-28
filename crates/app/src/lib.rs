@@ -141,14 +141,13 @@ pub fn run(arg: Option<PathBuf>) {
         while let Ok(urls) = requests.try_recv() {
             paths.extend(urls.iter().filter_map(|url| path_from_url(url)));
         }
-        workspace::open_at_start(paths, cx);
+        let startup = workspace::open_at_start(paths, cx);
         cx.spawn(async move |cx| {
+            startup.await;
             while let Ok(urls) = requests.recv().await {
-                cx.update(|cx| {
-                    for path in urls.iter().filter_map(|url| path_from_url(url)) {
-                        workspace::open_path(&path, cx);
-                    }
-                });
+                for path in urls.iter().filter_map(|url| path_from_url(url)) {
+                    cx.update(|cx| workspace::open_path(&path, cx)).await;
+                }
             }
         })
         .detach();

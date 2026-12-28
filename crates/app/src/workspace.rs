@@ -182,35 +182,45 @@ pub fn init(cx: &mut App) {
 
 /// The first windows: one for each of `paths` (folders, or files to open in their folder), or else
 /// the windows open when subwy last quit, or else an empty one.
-pub fn open_at_start(paths: Vec<PathBuf>, cx: &mut App) {
-    let mut opened = false;
-    for path in paths {
-        opened |= open_path(&path, cx).is_some();
-    }
-    if !opened && crate::settings(cx).reopen_windows {
-        for root in session::load(&session::default_path())
-            .windows
-            .into_iter()
-            .filter_map(|w| w.root)
-            .filter(|root| root.is_dir())
-        {
-            open_path(&root, cx);
+pub fn open_at_start(paths: Vec<PathBuf>, cx: &mut App) -> Task<()> {
+    cx.spawn(async move |cx| {
+        // Wait for each window to register before choosing where the next file goes.
+        let mut opened = false;
+        for path in paths {
+            opened |= cx.update(|cx| open_path(&path, cx)).await.is_some();
         }
-    }
-    if live_windows(cx).is_empty() {
-        open_window(None, None, cx);
-    }
+        if !opened && cx.update(|cx| crate::settings(cx).reopen_windows) {
+            for root in session::load(&session::default_path())
+                .windows
+                .into_iter()
+                .filter_map(|w| w.root)
+                .filter(|root| root.is_dir())
+            {
+                cx.update(|cx| open_path(&root, cx)).await;
+            }
+        }
+        if cx.update(|cx| live_windows(cx).is_empty()) {
+            cx.update(open_empty_window).await;
+        }
+    })
 }
 
 /// Opens a folder, or a file inside its folder, as subwy does for a path from the command line or
 /// Finder: in the window that already has it, else in an empty window, else in a new one.
 /// Returns the window it used.
-pub fn open_path(path: &Path, cx: &mut App) -> Option<AnyWindowHandle> {
-    let path = std::fs::canonicalize(path).ok()?;
+pub fn open_path(path: &Path, cx: &mut App) -> Task<Option<AnyWindowHandle>> {
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return Task::ready(None);
+    };
     let (root, file) = if path.is_dir() {
         (path, None)
     } else {
-        (path.parent()?.to_path_buf(), Some(path))
+        (
+            path.parent()
+                .expect("canonical file has parent")
+                .to_path_buf(),
+            Some(path),
+        )
     };
     let empty = live_windows(cx)
         .into_iter()
@@ -225,7 +235,7 @@ pub fn open_folder_from(
     root: PathBuf,
     from: AnyWindowHandle,
     cx: &mut App,
-) -> Option<AnyWindowHandle> {
+) -> Task<Option<AnyWindowHandle>> {
     let empty = live_windows(cx)
         .into_iter()
         .find(|(handle, workspace)| *handle == from && workspace.read(cx).panel.is_none())
@@ -234,7 +244,7 @@ pub fn open_folder_from(
 }
 
 /// Opens an empty window (File > New Window).
-pub fn open_empty_window(cx: &mut App) -> Option<AnyWindowHandle> {
+pub fn open_empty_window(cx: &mut App) -> Task<Option<AnyWindowHandle>> {
     open_window(None, None, cx)
 }
 
@@ -245,7 +255,7 @@ fn open_in(
     file: Option<PathBuf>,
     empty: Option<AnyWindowHandle>,
     cx: &mut App,
-) -> Option<AnyWindowHandle> {
+) -> Task<Option<AnyWindowHandle>> {
     let showing = live_windows(cx)
         .into_iter()
         .filter_map(|(handle, workspace)| {
@@ -274,7 +284,7 @@ fn open_in(
     };
     let background =
         cx.has_global::<OffscreenWindows>() || std::env::var_os("SUBWY_BACKGROUND").is_some();
-    handle
+    let result = handle
         .update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
                 if take_root {
@@ -288,8 +298,8 @@ fn open_in(
                 window.activate_window();
             }
         })
-        .ok()?;
-    Some(handle)
+        .ok();
+    Task::ready(result.map(|_| handle))
 }
 
 /// Opens a new window on `root` (or an empty one) with `file` open in it.
@@ -297,7 +307,7 @@ fn open_window(
     root: Option<PathBuf>,
     file: Option<PathBuf>,
     cx: &mut App,
-) -> Option<AnyWindowHandle> {
+) -> Task<Option<AnyWindowHandle>> {
     let offscreen = cx.has_global::<OffscreenWindows>();
     let first_size = size(px(1280.), px(800.));
     let bounds = if offscreen {
@@ -333,13 +343,13 @@ fn open_window(
             workspace
         })
     });
-    match opened {
+    cx.spawn(async move |_| match opened.await {
         Ok((handle, _)) => Some(handle),
         Err(err) => {
             eprintln!("subwy: could not open a window: {err}");
             None
         }
-    }
+    })
 }
 
 /// The windows still open, oldest first.
@@ -493,7 +503,7 @@ impl Workspace {
             let from = self.window;
             // After this update: choosing the window reads every workspace, this one included.
             cx.defer(move |cx| {
-                open_folder_from(root, from, cx);
+                open_folder_from(root, from, cx).detach();
             });
         }
     }
@@ -855,6 +865,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let folders = self.folders(cx);
+        let mut external = Vec::new();
         for path in paths {
             match folders.as_ref().and_then(|folders| folders.relative(path)) {
                 Some(rel) if path.is_file() => {
@@ -878,14 +889,17 @@ impl Workspace {
                 }
                 // A folder of this window: nothing to open.
                 Some(_) => {}
-                None => {
-                    // Other windows read this one while opening; let this update end first.
-                    let path = path.clone();
-                    cx.defer(move |cx| {
-                        open_path(&path, cx);
-                    });
-                }
+                None => external.push(path.clone()),
             }
+        }
+        if !external.is_empty() {
+            // Wait for the first window to register before opening its other files.
+            cx.spawn(async move |_, cx| {
+                for path in external {
+                    cx.update(|cx| open_path(&path, cx)).await;
+                }
+            })
+            .detach();
         }
         if self.panel.is_some() {
             self.focus_editor_area(window, cx);
@@ -1664,7 +1678,7 @@ impl Workspace {
                     _ => return,
                 }
             }
-            let _ = cx.update(|_, cx| open_folder_from(root, from, cx));
+            let _ = cx.update(|_, cx| open_folder_from(root, from, cx).detach());
         })
         .detach();
     }
@@ -2342,7 +2356,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_folder))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| {
                 cx.defer(|cx| {
-                    open_empty_window(cx);
+                    open_empty_window(cx).detach();
                 })
             }))
             .on_action(cx.listener(Self::focus_tree))

@@ -30,7 +30,6 @@ gpui-kit = { workspace = true, features = [
     "tree-sitter-html",
     "tree-sitter-css",
 ] }
-gpui-pre-platform.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
