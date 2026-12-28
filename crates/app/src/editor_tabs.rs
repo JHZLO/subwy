@@ -1507,6 +1507,14 @@ impl EditorTabs {
             let offset = state.text().position_to_offset(&cursor);
             state.set_selected_range(offset..offset, cx);
         });
+        if self
+            .occurrences
+            .as_ref()
+            .is_some_and(|run| run.editor == tab.editor.entity_id())
+        {
+            self.occurrences = None;
+        }
+        tab.edits += 1;
         tab.stamp = file.stamp;
         tab.line_ending = file.line_ending;
         tab.bom = file.bom;
@@ -1523,17 +1531,29 @@ impl EditorTabs {
         let Some(index) = self.index_of(id) else {
             return;
         };
-        let path = self.abs(&self.tabs[index].path);
-        let read = cx
-            .background_executor()
-            .spawn(async move { fs::read_text(&path) });
+        let tab = &self.tabs[index];
+        let path = self.abs(&tab.path);
+        let (edits, stamp, conflict) = (tab.edits, tab.stamp, tab.conflict);
+        let read = cx.background_executor().spawn(async move {
+            let file = fs::read_text(&path);
+            (path, file)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let file = read.await;
+            let (path, file) = read.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let Some(index) = this.index_of(id) else {
                     return;
                 };
+                let tab = &this.tabs[index];
+                if this.abs(&tab.path) != path
+                    || tab.stamp != stamp
+                    || tab.conflict != conflict
+                    || tab.saving
+                {
+                    return;
+                }
                 match file {
+                    Ok(file) if tab.edits != edits => this.tabs[index].conflict = Some(file.stamp),
                     Ok(file) => this.reload(index, file, window, cx),
                     Err(ReadError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
                         this.tabs[index].deleted = true;
