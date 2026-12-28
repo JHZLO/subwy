@@ -14,8 +14,8 @@ use gpui_kit::component::{
     button::Button,
     dialog::{DialogEntrance, DialogFooter},
     input::{
-        DefinitionProvider, Editor, EditorState, Escape, InputEvent, MoveDown, MoveUp, Paste,
-        Position, Rope, RopeExt as _, TabSize,
+        DefinitionProvider, Editor, EditorState, Escape, InputEvent, InputState, MoveDown, MoveUp,
+        Paste, Position, Rope, RopeExt as _, TabSize,
     },
     tooltip::Tooltip,
 };
@@ -39,6 +39,39 @@ use crate::{
     project_panel,
     theme::{self, Palette, c, size, z},
 };
+
+/// gpui-kit 0.9.1 only reports committed text. If the next IME syllable starts
+/// before redraw, Find sees a stale query and selects the previous syllable.
+pub fn init_find_ime(cx: &mut App) {
+    cx.observe_new::<InputState>(|_, window, cx| {
+        let Some(window) = window else { return };
+        let mut composing = None;
+        cx.observe_in(&cx.entity(), window, move |input, _, window, cx| {
+            if !input.focus_handle(cx).is_focused(window)
+                || !window
+                    .context_stack()
+                    .iter()
+                    .any(|ctx| ctx.contains("SearchPanel"))
+            {
+                composing = None;
+                return;
+            }
+            if input.marked_text_range(window, cx).is_some() {
+                let value = input.value();
+                if composing.as_ref() != Some(&value) {
+                    composing = Some(value);
+                    cx.emit(InputEvent::Change);
+                }
+            } else if let Some(previous) = composing.take()
+                && previous != input.value()
+            {
+                cx.emit(InputEvent::Change);
+            }
+        })
+        .detach();
+    })
+    .detach();
+}
 
 /// How far up and down from a list item Tab looks for its list's indent unit; nearby lines
 /// show it, and the bound keeps the key cheap in a long block.

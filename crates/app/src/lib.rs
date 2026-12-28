@@ -93,6 +93,7 @@ pub fn init(cx: &mut App) {
         saving: Task::ready(()),
     });
     gpui_kit::init(cx);
+    editor_tabs::init_find_ime(cx);
     theme::init(cx);
     // The user's keys are bound after subwy's own, so they win.
     if let Some(problem) = keymap::bind_all(cx) {

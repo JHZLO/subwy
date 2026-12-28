@@ -1,9 +1,10 @@
-//! Find in the folder (Cmd+Shift+F).
+//! Find in the editor (Cmd+F) and folder (Cmd+Shift+F).
 
 use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
     component::{Theme, ThemeMode},
+    test::TestWindowExt as _,
     *,
 };
 
@@ -67,7 +68,101 @@ fn backlinks(check: &mut Check) {
     expect_reference(check, window, "enter opens the linking line", "a.md:2");
 }
 
+fn editor_find(check: &mut Check) {
+    use gpui_kit::component::input::{EditorState, InputEvent, InputState};
+    let editor = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let _editor_observer = check.cx.update(|cx| {
+        let editor = editor.clone();
+        cx.observe_new::<EditorState>(move |_, _, cx| *editor.borrow_mut() = Some(cx.weak_entity()))
+    });
+    let inputs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _observer = check.cx.update(|cx| {
+        let inputs = inputs.clone();
+        cx.observe_new::<InputState>(move |_, _, cx| inputs.borrow_mut().push(cx.weak_entity()))
+    });
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(dir.path().join("example"), "leaf 준영\n").expect("write");
+    let window = check.open(Some(dir.path()));
+    check.keys(window, "down down enter cmd-f");
+    // Draw between characters so the search panel sees each change to the viewport anchor.
+    for key in ["l", "e", "a", "f"] {
+        check
+            .cx
+            .update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("window");
+        check.keys(window, key);
+    }
+    let editor = editor.borrow().as_ref().unwrap().upgrade().unwrap();
+    let query = check
+        .cx
+        .update(|cx| editor.read(cx).search_session().query.clone());
+    check.expect_eq("Find keeps consecutive keystrokes", query.as_str(), "leaf");
+    check.keys(window, "cmd-a backspace escape cmd-f");
+    let field = check
+        .cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            inputs
+                .borrow()
+                .iter()
+                .filter_map(|input| input.upgrade())
+                .find(|input| input.focus_handle(cx).is_focused(window))
+                .expect("focused Find field")
+        })
+        .unwrap();
+    // macOS can start the next syllable before the frame for the committed one.
+    let next = check.cx.update(|cx| {
+        cx.subscribe(&field, move |field, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && field.read(cx).value() == "준" {
+                cx.update_window(window, |_, window, cx| {
+                    field.update(cx, |input, cx| {
+                        input.replace_and_mark_text_in_range(None, "ㅇ", Some(1..1), window, cx)
+                    });
+                })
+                .unwrap();
+            }
+        })
+    });
+    check
+        .cx
+        .update_window(window, |_, window, cx| {
+            field.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "준", Some(1..1), window, cx);
+                input.replace_text_in_range(None, "준", window, cx);
+            });
+        })
+        .unwrap();
+    drop(next);
+    check
+        .cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            field.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "영", Some(1..1), window, cx);
+                input.replace_text_in_range(None, "영", window, cx);
+            });
+        })
+        .unwrap();
+    let query = check.cx.update(|cx| field.read(cx).value().to_string());
+    check.expect_eq(
+        "Find keeps consecutive IME syllables",
+        query.as_str(),
+        "준영",
+    );
+    let result = check.cx.update(|cx| {
+        let search = editor.read(cx).search_session();
+        (search.query.clone(), search.matcher.len())
+    });
+    check.expect_eq(
+        "Find matches the full query",
+        result,
+        ("준영".to_string(), 1),
+    );
+    check.keys(window, "escape cmd-w");
+}
+
 pub fn run(check: &mut Check) {
+    editor_find(check);
     backlinks(check);
     let fixture = fixture();
     let window = check.open(Some(fixture.path()));
