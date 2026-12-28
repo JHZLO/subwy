@@ -340,60 +340,117 @@ fn create_temp_beside(target: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     }
 }
 
-/// Writes `bytes` to a new file in the folder `dir`, made if missing: `{stem}-1.{ext}`, or the
-/// first of `-2`, `-3`, ... that is free. Returns its path; nothing that exists is replaced.
-pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let mut n = 1;
-    loop {
-        let path = dir.join(format!("{stem}-{n}.{ext}"));
-        // `create_new` checks and creates in one step, so a file that appears meanwhile is kept.
-        match std::fs::OpenOptions::new()
+/// A picture belongs to the pending insertion until its link is in the document.
+/// Dropping a partial batch also rolls back earlier copies in that batch.
+pub struct PendingPicture {
+    pub relative: String,
+    created: Option<(PathBuf, std::fs::Metadata)>,
+}
+
+impl PendingPicture {
+    pub fn keep(mut self) {
+        self.created = None;
+    }
+
+    fn create(
+        path: PathBuf,
+        mut source: impl io::Read,
+        permissions: Option<std::fs::Permissions>,
+    ) -> io::Result<Self> {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    // Only the half-written file this call made, as a failed save drops its
-                    // temporary file.
-                    let _ = std::fs::remove_file(&path);
-                    return Err(err);
-                }
-                return Ok(path);
+            .mode(permissions.as_ref().map_or(0o666, |p| p.mode()))
+            .open(&path)?;
+        let result = (|| {
+            io::copy(&mut source, &mut file)?;
+            if let Some(permissions) = permissions {
+                file.set_permissions(permissions)?;
             }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => n += 1,
-            Err(err) => return Err(err),
+            file.sync_all()?;
+            file.metadata()
+        })();
+        match result {
+            Ok(meta) => Ok(Self {
+                relative: format!(
+                    "{}/{}",
+                    crate::markdown::IMAGE_DIR,
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                created: Some((path, meta)),
+            }),
+            Err(err) => {
+                if let Ok(meta) = file.metadata() {
+                    Self::discard(&path, &meta);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn discard(path: &Path, original: &std::fs::Metadata) {
+        use std::os::unix::fs::MetadataExt as _;
+        // The user may have edited or replaced the copy while the editor was busy.
+        if let Ok(now) = std::fs::symlink_metadata(path)
+            && now.dev() == original.dev()
+            && now.ino() == original.ino()
+            && now.len() == original.len()
+            && now.mtime() == original.mtime()
+            && now.mtime_nsec() == original.mtime_nsec()
+            && let Err(err) = std::fs::remove_file(path)
+        {
+            eprintln!("subwy: could not discard a pending image: {err}");
         }
     }
 }
 
-/// Where a picture dropped on a Markdown file in the folder `dir` is linked from, relative to
-/// `dir` with `/` between folders: its own place when it is already under `dir`, else a copy in
-/// the images folder there, under a name nothing has (Finder's ` copy`).
-pub fn place_picture(dir: &Path, picture: &Path) -> Result<String, NameError> {
-    let slashed = |path: &Path| {
-        path.components()
-            .map(|part| part.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/")
-    };
+impl Drop for PendingPicture {
+    fn drop(&mut self) {
+        if let Some((path, original)) = &self.created {
+            Self::discard(path, original);
+        }
+    }
+}
+
+/// A pasted screenshot gets the first free numbered name beside the other images.
+pub fn write_new(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<PendingPicture> {
+    std::fs::create_dir_all(dir)?;
+    let mut n = 1;
+    loop {
+        let path = dir.join(format!("{stem}-{n}.{ext}"));
+        match PendingPicture::create(path, bytes, None) {
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            result => return result,
+        }
+    }
+}
+
+/// Link local pictures in place. Only an external picture needs a new file.
+pub fn place_picture(dir: &Path, picture: &Path) -> Result<PendingPicture, NameError> {
     if let Ok(inside) = picture.strip_prefix(dir) {
-        return Ok(slashed(inside));
+        return Ok(PendingPicture {
+            relative: inside.to_string_lossy().into_owned(),
+            created: None,
+        });
     }
     let images = dir.join(crate::markdown::IMAGE_DIR);
     std::fs::create_dir_all(&images)?;
     let name = picture
         .file_name()
         .ok_or(NameError::Invalid)?
-        .to_string_lossy()
-        .into_owned();
-    let copy = copy_into(
-        picture,
-        &images,
-        &free_name(&images, &name, EntryKind::File),
-    )?;
-    Ok(slashed(copy.strip_prefix(dir).unwrap_or(&copy)))
+        .to_string_lossy();
+    let source = std::fs::File::open(picture)?;
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(NameError::Invalid);
+    }
+    let path = images.join(free_name(&images, &name, EntryKind::File));
+    Ok(PendingPicture::create(
+        path,
+        source,
+        Some(meta.permissions()),
+    )?)
 }
 
 /// The path a file should be written to: a symlink's target, so saving never replaces the link.
@@ -1272,19 +1329,18 @@ mod tests {
         let notes = root.path().join("notes");
         write(&notes.join("shots/a.png"), "a");
         write(&root.path().join("out/my pic.png"), "b");
-        assert_eq!(
-            place_picture(&notes, &notes.join("shots/a.png")).unwrap(),
-            "shots/a.png"
-        );
+        let local = place_picture(&notes, &notes.join("shots/a.png")).unwrap();
+        assert_eq!(local.relative, "shots/a.png");
+        drop(local);
+        assert!(notes.join("shots/a.png").exists());
         let outside = root.path().join("out/my pic.png");
-        assert_eq!(
-            place_picture(&notes, &outside).unwrap(),
-            "images/my pic.png"
-        );
-        assert_eq!(
-            place_picture(&notes, &outside).unwrap(),
-            "images/my pic copy.png"
-        );
+        let first = place_picture(&notes, &outside).unwrap();
+        assert_eq!(first.relative, "images/my pic.png");
+        first.keep();
+        let copy = place_picture(&notes, &outside).unwrap();
+        assert_eq!(copy.relative, "images/my pic copy.png");
+        drop(copy);
+        assert!(!notes.join("images/my pic copy.png").exists());
         assert_eq!(
             std::fs::read_to_string(notes.join("images/my pic.png")).unwrap(),
             "b"
@@ -1293,20 +1349,47 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_drop_rolls_back_only_its_own_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("notes");
+        let original = root.path().join("a.png");
+        write(&original, "image");
+        let result = [original.clone(), root.path().join("missing.png")]
+            .iter()
+            .map(|path| place_picture(&dir, path))
+            .collect::<Result<Vec<_>, _>>();
+        assert!(result.is_err());
+        assert!(!dir.join("images/a.png").exists());
+        assert!(original.is_file());
+
+        let pending = place_picture(&dir, &original).unwrap();
+        let path = dir.join(&pending.relative);
+        std::fs::rename(&path, dir.join("moved.png")).unwrap();
+        write(&path, "other");
+        drop(pending);
+        assert_eq!(std::fs::read(path).unwrap(), b"other");
+    }
+
+    #[test]
     fn a_new_file_takes_the_next_free_number() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("images");
         let first = write_new(&dir, "note", "png", b"one").unwrap();
-        assert_eq!(first, dir.join("note-1.png"));
+        assert_eq!(first.relative, "images/note-1.png");
         write(&dir.join("note-2.png"), "kept");
         let next = write_new(&dir, "note", "png", b"two").unwrap();
-        assert_eq!(next, dir.join("note-3.png"));
-        assert_eq!(std::fs::read(&first).unwrap(), b"one");
+        assert_eq!(next.relative, "images/note-3.png");
+        assert_eq!(std::fs::read(dir.join("note-1.png")).unwrap(), b"one");
         assert_eq!(
             std::fs::read_to_string(dir.join("note-2.png")).unwrap(),
             "kept"
         );
-        assert_eq!(std::fs::read(&next).unwrap(), b"two");
+        assert_eq!(std::fs::read(dir.join("note-3.png")).unwrap(), b"two");
+        write(&dir.join("note-1.png"), "edited");
+        drop(first);
+        drop(next);
+        assert!(dir.join("note-1.png").exists());
+        assert!(!dir.join("note-3.png").exists());
     }
 
     #[test]

@@ -216,8 +216,7 @@ struct PictureTarget {
     editor: EntityId,
     path: PathBuf,
     edits: u64,
-    selection: Range<usize>,
-    last_occurrence: Option<Range<usize>>,
+    selections: Vec<(Range<usize>, bool)>,
 }
 
 /// What a word count was taken of: the editor, its edits, its length and the selection.
@@ -2042,24 +2041,34 @@ impl EditorTabs {
         let stem = file
             .file_stem()
             .map_or("image".into(), |s| s.to_string_lossy().into_owned());
+        self.insert_pictures(tab, window, cx, move || {
+            let picture = fs::write_new(&dir, &stem, image.format.extension(), &image.bytes)?;
+            Ok(vec![picture])
+        });
+    }
+
+    fn insert_pictures(
+        &self,
+        tab: &Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        prepare: impl FnOnce() -> Result<Vec<fs::PendingPicture>, fs::NameError> + Send + 'static,
+    ) {
         let shown = tab.path.clone();
         let target = self.picture_target(tab, cx);
-        let write = cx.background_executor().spawn(async move {
-            fs::write_new(&dir, &stem, image.format.extension(), &image.bytes)
-        });
+        let background = cx.background_executor().clone();
+        let task = background.spawn(async move { prepare() });
         cx.spawn_in(window, async move |this, cx| {
-            let written = write.await;
+            let mut result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                match written {
-                    Ok(path) => {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        let link = markdown::image_link(&format!("{}/{name}", markdown::IMAGE_DIR));
-                        this.insert_picture_links(target, link, window, cx);
-                    }
+                match &mut result {
+                    Ok(pictures) => this.insert_picture_links(target, pictures, window, cx),
                     Err(err) => this.error = Some(format!("{}: {err}", shown.display())),
                 }
                 cx.notify();
             });
+            // If the window or the destination disappeared, discard copies off the UI thread.
+            background.spawn(async move { drop(result) }).detach();
         })
         .detach();
     }
@@ -2069,19 +2078,14 @@ impl EditorTabs {
             editor: tab.editor.entity_id(),
             path: self.abs(&tab.path),
             edits: tab.edits,
-            selection: tab.editor.read(cx).selected_range(),
-            last_occurrence: self
-                .occurrences
-                .as_ref()
-                .filter(|run| run.editor == tab.editor.entity_id())
-                .and_then(|run| run.additional.last().cloned()),
+            selections: tab.editor.read(cx).selections(),
         }
     }
 
     fn insert_picture_links(
         &mut self,
         target: PictureTarget,
-        links: String,
+        pictures: &mut Vec<fs::PendingPicture>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2089,8 +2093,16 @@ impl EditorTabs {
             && !tab.read_only
             && self.picture_target(tab, cx) == target
         {
+            let links = pictures
+                .iter()
+                .map(|picture| markdown::image_link(&picture.relative))
+                .collect::<Vec<_>>()
+                .join("\n");
             tab.editor
                 .update(cx, |state, cx| state.replace(links, window, cx));
+            for picture in pictures.drain(..) {
+                picture.keep();
+            }
         } else {
             self.error =
                 Some("The document or selection changed. Image links were not inserted.".into());
@@ -2118,32 +2130,13 @@ impl EditorTabs {
         }
         let file = self.abs(&tab.path);
         let dir = file.parent().unwrap_or(Path::new("")).to_path_buf();
-        let shown = tab.path.clone();
-        let target = self.picture_target(tab, cx);
         let paths = paths.to_vec();
-        let place = cx.background_executor().spawn(async move {
+        self.insert_pictures(tab, window, cx, move || {
             paths
                 .iter()
                 .map(|path| fs::place_picture(&dir, path))
-                .collect::<Result<Vec<_>, _>>()
+                .collect()
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let placed = place.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                match placed {
-                    Ok(paths) => {
-                        let links: Vec<String> = paths
-                            .iter()
-                            .map(|path| markdown::image_link(path.as_str()))
-                            .collect();
-                        this.insert_picture_links(target, links.join("\n"), window, cx);
-                    }
-                    Err(err) => this.error = Some(format!("{}: {err}", shown.display())),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
         true
     }
 
@@ -2911,7 +2904,10 @@ mod tests {
                 tabs.tabs[0]
                     .editor
                     .update(cx, |state, cx| state.set_selected_range(0..5, cx));
-                tabs.insert_picture_links(target, "link".into(), window, cx);
+                let images = dir.path().join("images");
+                let picture = fs::write_new(&images, "note", "png", b"image").unwrap();
+                tabs.insert_picture_links(target, &mut vec![picture], window, cx);
+                assert!(!images.join("note-1.png").exists());
                 assert_eq!(tabs.tabs[0].editor.read(cx).value(), "saved");
                 tabs.reload_from_disk(id, window, cx);
                 tabs.tabs[0]
