@@ -310,7 +310,10 @@ fn context_menu(check: &mut Check) {
     );
     // New File on a folder's row names a file inside it.
     right_click(check, window, 100., row_y(1));
-    check.keys(window, "down enter t o d o . m d enter");
+    check.keys(window, "down enter");
+    // In docs, the input sits below the guide folder and above notes.md.
+    click(check, window, 130., row_y(3));
+    check.keys(window, "t o d o . m d enter");
     check.expect_eq(
         "the menu's new file makes it in the row's folder",
         fixture.path().join("docs/todo.md").is_file(),

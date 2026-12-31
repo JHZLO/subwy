@@ -337,6 +337,16 @@ enum EditTarget {
 }
 
 impl EditTarget {
+    fn is_new_file(&self) -> bool {
+        matches!(
+            self,
+            Self::New {
+                kind: EntryKind::File,
+                ..
+            }
+        )
+    }
+
     fn hints(&self) -> &'static [(&'static str, &'static str)] {
         match self {
             EditTarget::New { .. } => &[("↩", "Create"), ("Esc", "Cancel")],
@@ -362,7 +372,7 @@ enum Item {
     New {
         depth: usize,
         name: String,
-        folder: bool,
+        kind: EntryKind,
     },
 }
 
@@ -534,7 +544,13 @@ impl ProjectPanel {
             let Ok(entries) = listing.await else { return };
             let _ = this.update(cx, |this, cx| {
                 this.tree.set_listing(dir, entries);
-                if this.reveal_pending {
+                if this
+                    .edit
+                    .as_ref()
+                    .is_some_and(|edit| edit.target.is_new_file())
+                {
+                    this.reveal_new();
+                } else if this.reveal_pending {
                     this.reveal_selection();
                 }
                 cx.notify();
@@ -1111,7 +1127,14 @@ impl ProjectPanel {
         let Some(Menu::New { dir, .. }) = self.menu.take() else {
             return;
         };
+        if kind == EntryKind::File {
+            self.reveal_pending = false;
+        }
         self.start_edit(EditTarget::New { dir, kind }, "", 0..0, window, cx);
+        self.reveal_new();
+    }
+
+    fn reveal_new(&self) {
         if let Some(index) = self
             .items(self.tree.rows())
             .iter()
@@ -1568,7 +1591,14 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let input = cx.new(|cx| InputState::new(window, cx));
+        let input = cx.new(|cx| {
+            let input = InputState::new(window, cx);
+            if target.is_new_file() {
+                input.placeholder("name")
+            } else {
+                input
+            }
+        });
         input.update(cx, |state, cx| {
             state.set_value(text.to_string(), window, cx);
             state.set_selected_range(select, cx);
@@ -1808,19 +1838,24 @@ impl ProjectPanel {
         let Some((dir, kind, typed)) = new else {
             return rows.into_iter().map(Item::Row).collect();
         };
-        let at = tree::landing(&rows, dir, typed, kind);
+        // Keep the file input still while typing. The created file sorts with its siblings.
+        let at = tree::landing(
+            &rows,
+            dir,
+            if kind == EntryKind::File { "" } else { typed },
+            kind,
+        );
         let depth = rows
             .iter()
             .find(|r| &r.path == dir)
             .map_or(0, |r| r.depth + 1);
-        let folder = kind == EntryKind::Dir || typed.ends_with('/');
         let mut items: Vec<Item> = rows.into_iter().map(Item::Row).collect();
         items.insert(
             at.min(items.len()),
             Item::New {
                 depth,
                 name: typed.clone(),
-                folder,
+                kind,
             },
         );
         items
@@ -2060,45 +2095,43 @@ impl ProjectPanel {
         })
     }
 
-    /// Where a new item will land while its name is typed on the command line: its icon and the
-    /// name so far, in the color of the line that will reach it (red once a name is refused).
+    /// Files are named in the row. Folders preview the name from the command line.
     fn render_new(
         depth: usize,
         name: &str,
-        folder: bool,
-        refused: bool,
+        kind: EntryKind,
+        edit: &EditView,
         cx: &App,
     ) -> Stateful<Div> {
         let p = theme::colors(cx);
+        let refused = edit.error.is_some();
         let color = if refused {
             p.ansi[1]
         } else {
             p.route[depth.saturating_sub(1) % p.route.len()]
         };
-        let icon = if folder {
+        let icon = if kind == EntryKind::Dir || name.ends_with('/') {
             icons::folder_icon(false)
         } else {
             icons::file_icon(name)
         };
-        let shown = match (name.is_empty(), folder) {
-            (false, _) => name.to_string(),
-            (true, true) => "folder name".to_string(),
-            (true, false) => "name".to_string(),
-        };
-        Self::row_frame("tree-new", depth, cx)
+        let row = Self::row_frame("tree-new", depth, cx)
             .child(div().size(z(CHEVRON_SLOT, cx)).flex_none())
             .child(
                 Icon::new(icon)
                     .size(z(ICON_SIZE, cx))
                     .flex_none()
                     .text_color(c(color)),
-            )
-            .child(
-                div()
-                    .italic()
-                    .text_color(c(if refused { p.ansi[1] } else { p.sub }))
-                    .child(shown),
-            )
+            );
+        if kind == EntryKind::File {
+            return row.child(edit_field(edit, cx));
+        }
+        row.child(
+            div()
+                .italic()
+                .text_color(c(if refused { p.ansi[1] } else { p.sub }))
+                .child(if name.is_empty() { "folder name" } else { name }.to_string()),
+        )
     }
 
     /// One of the speed search's buttons; `step` moves among the matches, none closes the search.
@@ -2538,7 +2571,7 @@ fn edit_field(edit: &EditView, cx: &App) -> impl IntoElement {
         })
 }
 
-/// The command line in place of the key hints, for Cmd+N, F5 and F6: what is done (`badge`), in
+/// The command line in place of the key hints, for new folders, F5 and F6: what is done (`badge`), in
 /// which folder (`place`, when the input holds a name alone), the input, and why the last Enter
 /// was refused.
 fn command_line(
@@ -2766,7 +2799,10 @@ impl Render for ProjectPanel {
             None => hint_keys(selected_row.as_ref()),
         };
         let command = self.edit.as_ref().and_then(|edit| match &edit.target {
-            EditTarget::New { dir, kind } => {
+            EditTarget::New {
+                dir,
+                kind: EntryKind::Dir,
+            } => {
                 let place = if dir.as_os_str().is_empty() {
                     self.folders
                         .first()
@@ -2776,13 +2812,12 @@ impl Render for ProjectPanel {
                 } else {
                     dir.display().to_string()
                 };
-                let badge = if *kind == EntryKind::Dir {
-                    "NEW FOLDER"
-                } else {
-                    "NEW FILE"
-                };
-                Some((badge.into(), Some(place)))
+                Some(("NEW FOLDER".into(), Some(place)))
             }
+            EditTarget::New {
+                kind: EntryKind::File,
+                ..
+            } => None,
             EditTarget::Transfer { sources, cut } => {
                 let verb = if *cut { "MOVE" } else { "COPY" };
                 let badge: SharedString = match sources.len() {
@@ -3090,21 +3125,10 @@ impl Render for ProjectPanel {
                                             })
                                             .into_any_element()
                                         }
-                                        (
-                                            Item::New {
-                                                depth,
-                                                name,
-                                                folder,
-                                            },
-                                            Some(edit),
-                                        ) => Self::render_new(
-                                            *depth,
-                                            name,
-                                            *folder,
-                                            edit.error.is_some(),
-                                            cx,
-                                        )
-                                        .into_any_element(),
+                                        (Item::New { depth, name, kind }, Some(edit)) => {
+                                            Self::render_new(*depth, name, *kind, edit, cx)
+                                                .into_any_element()
+                                        }
                                         (Item::New { .. }, None) => div().into_any_element(),
                                     })
                                     .collect()
@@ -3114,7 +3138,7 @@ impl Render for ProjectPanel {
                         .size_full(),
                     ),
             )
-            // Naming a new item takes the hint line for its command line, even with hints hidden.
+            // Folder creation and transfers use the command line even with hints hidden.
             .map(|el| match command {
                 Some((edit, badge, place)) => el.child(command_line(&edit, badge, place, cx)),
                 None => el.when(self.show_key_hints, |el| el.child(key_hints(hints, cx))),
